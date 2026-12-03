@@ -1,137 +1,212 @@
-import pygame
-import random
+#Imports
+import pygame, sys
+from pygame.locals import *
+import random, time
 
+#Initializing
 pygame.init()
 
-# Screen settings
-WIDTH = 500
-HEIGHT = 600
-screen = pygame.display.set_mode((WIDTH, HEIGHT))
-pygame.display.set_caption("Racer")
+#Setting up FPS
+FPS = 60
+FramePerSec = pygame.time.Clock()
 
-clock = pygame.time.Clock()
-font = pygame.font.SysFont("Arial", 25)
-
-# Colors
-WHITE = (255, 255, 255)
+#Creating colors
+BLUE  = (0, 0, 255)
+RED   = (255, 0, 0)
+GREEN = (0, 255, 0)
 BLACK = (0, 0, 0)
-RED = (220, 0, 0)
-BLUE = (0, 100, 255)
-YELLOW = (255, 220, 0)
-ORANGE = (255, 140, 0)
-PURPLE = (160, 32, 240)
-GRAY = (100, 100, 100)
-GREEN = (0, 150, 0)
+WHITE = (255, 255, 255)
 
-# Player
-player = pygame.Rect(220, 480, 50, 80)
-player_speed = 5
+#Other Variables for use in the program
+SCREEN_WIDTH = 400
+SCREEN_HEIGHT = 600
+ENEMY_SPEED = 5          # speed of the enemy (grows when player earns coins)
+COIN_SPEED = 5           # coins always fall with the same speed
+SCORE = 0                # number of enemies passed
+COINS = 0                # total VALUE of collected coins (sum of weights)
 
-# Enemy
-enemy = pygame.Rect(random.randint(100, 350), -100, 50, 80)
-enemy_speed = 5
+N = 5                    # every N coins earned the enemy gets faster
+SPEED_STEP = 1           # how much faster
+next_speedup = N         # coin total at which the next speed-up happens
 
-# Coin settings
-coin = pygame.Rect(random.randint(110, 370), -300, 25, 25)
-coin_speed = 5
-coin_weight = 1
-coin_color = YELLOW
-coins = 0
+# NEW: coin types with different weights.
+# weight = value of the coin, chance = probability of appearing (in %)
+COIN_TYPES = [
+    {"weight": 1, "radius": 10, "color": (205, 127, 50),  "chance": 60},   # bronze
+    {"weight": 2, "radius": 13, "color": (192, 192, 192), "chance": 30},   # silver
+    {"weight": 3, "radius": 16, "color": (255, 215, 0),   "chance": 10},   # gold
+]
 
-# The enemy becomes faster after every 5 collected points
-N = 5
-speed_level = 0
+#Setting up Fonts
+font = pygame.font.SysFont("Verdana", 60)
+font_small = pygame.font.SysFont("Verdana", 20)
+font_tiny = pygame.font.SysFont("Verdana", 12, bold=True)
+game_over = font.render("Game Over", True, BLACK)
 
-# Choose a random coin weight and color
-def create_coin():
-    global coin_weight, coin_color
+# If files from the tutorial archive are missing, simple drawn pictures are used instead
+def load_image(name, size, color):
+    try:
+        return pygame.image.load(name)
+    except (FileNotFoundError, pygame.error):
+        surf = pygame.Surface(size, pygame.SRCALPHA)
+        pygame.draw.rect(surf, color, (0, 0, size[0], size[1]), border_radius=8)
+        pygame.draw.rect(surf, (150, 200, 255), (6, 12, size[0] - 12, 16))   # windshield
+        return surf
 
-    coin.x = random.randint(110, 370)
-    coin.y = -random.randint(100, 400)
-    coin_weight = random.randint(1, 3)
 
-    if coin_weight == 1:
-        coin_color = YELLOW
-    elif coin_weight == 2:
-        coin_color = ORANGE
-    else:
-        coin_color = PURPLE
+def load_background():
+    try:
+        return pygame.image.load("AnimatedStreet.png")
+    except (FileNotFoundError, pygame.error):
+        surf = pygame.Surface((400, 600))
+        surf.fill((34, 139, 34))
+        pygame.draw.rect(surf, (60, 60, 60), (40, 0, 320, 600))
+        for y in range(0, 600, 80):
+            pygame.draw.rect(surf, (255, 255, 255), (197, y, 6, 40))
+        return surf
 
-create_coin()
 
-running = True
+def play_crash():
+    try:
+        pygame.mixer.Sound('crash.wav').play()
+    except (FileNotFoundError, pygame.error):
+        pass
 
-while running:
-    clock.tick(60)
 
-    # Events
+#Images (files from the tutorial archive must be in the same folder)
+background = load_background()
+
+#Create a white screen
+DISPLAYSURF = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+DISPLAYSURF.fill(WHITE)
+pygame.display.set_caption("Game")
+
+
+class Enemy(pygame.sprite.Sprite):
+      def __init__(self):
+        super().__init__()
+        self.image = load_image("Enemy.png", (45, 80), (200, 30, 30))
+        self.rect = self.image.get_rect()
+        self.rect.center = (random.randint(40, SCREEN_WIDTH-40), 0)
+
+      def move(self):
+        global SCORE
+        self.rect.move_ip(0, ENEMY_SPEED)       # uses the enemy's own speed
+        if (self.rect.top > 600):
+            SCORE += 1
+            self.rect.top = 0
+            self.rect.center = (random.randint(40, SCREEN_WIDTH - 40), 0)
+
+
+class Player(pygame.sprite.Sprite):
+    def __init__(self):
+        super().__init__()
+        self.image = load_image("Player.png", (45, 80), (30, 80, 200))
+        self.rect = self.image.get_rect()
+        self.rect.center = (160, 520)
+
+    def move(self):
+        pressed_keys = pygame.key.get_pressed()
+
+        if self.rect.left > 0:
+              if pressed_keys[K_LEFT]:
+                  self.rect.move_ip(-5, 0)
+        if self.rect.right < SCREEN_WIDTH:
+              if pressed_keys[K_RIGHT]:
+                  self.rect.move_ip(5, 0)
+
+
+# Coin with a random weight: bigger and differently coloured coins are worth more
+class Coin(pygame.sprite.Sprite):
+    def __init__(self):
+        super().__init__()
+        # random.choices picks one coin type using the "chance" values as probabilities
+        kind = random.choices(COIN_TYPES, weights=[t["chance"] for t in COIN_TYPES])[0]
+        self.weight = kind["weight"]
+        r = kind["radius"]
+        self.image = pygame.Surface((r * 2, r * 2), pygame.SRCALPHA)
+        pygame.draw.circle(self.image, kind["color"], (r, r), r)
+        pygame.draw.circle(self.image, BLACK, (r, r), r, 2)
+        label = font_tiny.render(str(self.weight), True, BLACK)    # weight written on the coin
+        self.image.blit(label, label.get_rect(center=(r, r)))
+        self.rect = self.image.get_rect()
+        self.rect.center = (random.randint(40, SCREEN_WIDTH-40), 0)
+
+    def move(self):
+        self.rect.move_ip(0, COIN_SPEED)
+        if (self.rect.top > SCREEN_HEIGHT):
+            self.kill()
+
+
+#Setting up Sprites
+P1 = Player()
+E1 = Enemy()
+
+#Creating Sprites Groups
+enemies = pygame.sprite.Group()
+enemies.add(E1)
+coins = pygame.sprite.Group()
+all_sprites = pygame.sprite.Group()
+all_sprites.add(P1)
+all_sprites.add(E1)
+
+#Adding a new User event for creating coins
+SPAWN_COIN = pygame.USEREVENT + 2
+pygame.time.set_timer(SPAWN_COIN, 1200)
+
+#Game Loop
+while True:
+
+    #Cycles through all events occurring
     for event in pygame.event.get():
-        if event.type == pygame.QUIT:
-            running = False
+        if event.type == SPAWN_COIN and random.randint(1, 100) <= 75:
+              C1 = Coin()
+              coins.add(C1)
+              all_sprites.add(C1)
+        if event.type == QUIT:
+            pygame.quit()
+            sys.exit()
 
-    # Player movement
-    keys = pygame.key.get_pressed()
+    DISPLAYSURF.blit(background, (0,0))
+    scores = font_small.render(str(SCORE), True, BLACK)
+    DISPLAYSURF.blit(scores, (10,10))
 
-    if keys[pygame.K_LEFT] and player.left > 100:
-        player.x -= player_speed
+    # Coins in the top right corner
+    coin_text = font_small.render("Coins: " + str(COINS), True, BLACK)
+    DISPLAYSURF.blit(coin_text, (SCREEN_WIDTH - coin_text.get_width() - 10, 10))
+    # Current enemy speed (helps to see the speed-up working)
+    speed_text = font_tiny.render("Enemy speed: " + str(ENEMY_SPEED), True, BLACK)
+    DISPLAYSURF.blit(speed_text, (10, 35))
 
-    if keys[pygame.K_RIGHT] and player.right < 400:
-        player.x += player_speed
+    #Moves and Re-draws all Sprites
+    for entity in all_sprites:
+        DISPLAYSURF.blit(entity.image, entity.rect)
+        entity.move()
 
-    if keys[pygame.K_UP] and player.top > 0:
-        player.y -= player_speed
+    # Collect coins: add the weight of each collected coin
+    for coin in pygame.sprite.spritecollide(P1, coins, True):
+        COINS += coin.weight
 
-    if keys[pygame.K_DOWN] and player.bottom < HEIGHT:
-        player.y += player_speed
+    # NEW: every time the player earns N more coins, the enemy gets faster.
+    # "while" is used because a heavy coin can jump over a threshold.
+    while COINS >= next_speedup:
+        ENEMY_SPEED += SPEED_STEP
+        next_speedup += N
 
-    # Move enemy
-    enemy.y += enemy_speed
+    #To be run if collision occurs between Player and Enemy
+    if pygame.sprite.spritecollideany(P1, enemies):
+          play_crash()
+          time.sleep(0.5)
 
-    if enemy.top > HEIGHT:
-        enemy.y = -100
-        enemy.x = random.randint(110, 340)
+          DISPLAYSURF.fill(RED)
+          DISPLAYSURF.blit(game_over, (30,250))
 
-    # Move coin
-    coin.y += coin_speed
-
-    if coin.top > HEIGHT:
-        create_coin()
-
-    # Collect coin and add its weight to the score
-    if player.colliderect(coin):
-        old_speed_level = coins // N
-        coins += coin_weight
-        new_speed_level = coins // N
-
-        # Increase enemy speed each time the score reaches another N points
-        if new_speed_level > old_speed_level:
-            enemy_speed += 2
-
-        create_coin()
-
-    # Check enemy collision
-    if player.colliderect(enemy):
-        running = False
-
-    # Draw background and road
-    screen.fill(GREEN)
-    pygame.draw.rect(screen, GRAY, (100, 0, 300, HEIGHT))
-
-    # Road lines
-    for y in range(0, HEIGHT, 100):
-        pygame.draw.rect(screen, WHITE, (245, y, 10, 50))
-
-    # Draw player, enemy and weighted coin
-    pygame.draw.rect(screen, BLUE, player)
-    pygame.draw.rect(screen, RED, enemy)
-    pygame.draw.ellipse(screen, coin_color, coin)
-
-    # Show score and enemy speed
-    coin_text = font.render("Coins: " + str(coins), True, WHITE)
-    speed_text = font.render("Enemy speed: " + str(enemy_speed), True, WHITE)
-    screen.blit(coin_text, (310, 10))
-    screen.blit(speed_text, (10, 10))
+          pygame.display.update()
+          for entity in all_sprites:
+                entity.kill()
+          time.sleep(2)
+          pygame.quit()
+          sys.exit()
 
     pygame.display.update()
-
-pygame.quit()
+    FramePerSec.tick(FPS)
