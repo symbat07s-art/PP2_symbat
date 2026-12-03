@@ -1,139 +1,148 @@
-import sys
+"""Application entry point for Snake TSIS 4."""
+
 import pygame
-import db
-from config import WIDTH, HEIGHT, BLACK, WHITE
+
+from config import WINDOW_HEIGHT, WINDOW_WIDTH
+from db import LeaderboardDB
 from game import SnakeGame
+from settings_store import load_settings, save_settings
 from ui import GameUI
-from settings_store import load_settings, save_settings, COLOR_PRESETS
 
-pygame.init()
-screen = pygame.display.set_mode((WIDTH, HEIGHT))
-pygame.display.set_caption("TSIS 4 - Snake")
-clock = pygame.time.Clock()
-font = pygame.font.SysFont("Arial", 22)
 
-settings = load_settings()
-ui = GameUI(screen)
-game = None
-screen_name = "menu"
-username = ""
-player_id = None
-personal_best = 0
-database_status = "Database: not connected"
-database_error = False
-saved_message = ""
-leaderboard_rows = []
-leaderboard_error = ""
-color_names = {tuple(value): name for name, value in COLOR_PRESETS.items()}
-color_name = color_names.get(tuple(settings["snake_color"]), "Custom")
+def main():
+    pygame.init()
+    try:
+        pygame.mixer.init()
+    except pygame.error:
+        pass
 
-try:
-    db.initialize_database()
-    database_status = "Database: connected"
-except Exception as error:
-    database_status = "Database: connection failed - check database_config.py"
-    database_error = True
-    print("Database error:", error)
+    screen = pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT))
+    pygame.display.set_caption("Snake — TSIS 4")
+    clock = pygame.time.Clock()
+    settings = load_settings()
+    database = LeaderboardDB()
+    database.initialize()
+    ui = GameUI(screen)
 
-running = True
-while running:
-    for event in pygame.event.get():
-        if event.type == pygame.QUIT:
-            running = False
+    state = "menu"
+    username = ""
+    game = None
+    saved_result = False
+    saved_message = ""
+    menu_notice = ""
+    leaderboard_rows = []
+    leaderboard_error = ""
+    settings_draft = None
+    running = True
 
-        if screen_name == "menu":
-            if event.type == pygame.TEXTINPUT:
-                if len(username) < 30:
-                    username += event.text
-            elif event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_BACKSPACE:
-                    username = username[:-1]
-                elif event.key == pygame.K_RETURN and username.strip():
-                    try:
-                        player_id = db.get_or_create_player(username.strip())
-                        personal_best = db.get_personal_best(player_id)
-                        game = SnakeGame(settings)
-                        screen_name = "game"
-                    except Exception as error:
-                        database_status = "Database error: configure PostgreSQL"
-                        print(error)
-                elif event.key == pygame.K_l:
-                    try:
-                        leaderboard_rows = db.get_top_players()
-                        leaderboard_error = ""
-                    except Exception as error:
-                        leaderboard_rows = []
-                        leaderboard_error = str(error)
-                    screen_name = "leaderboard"
-                elif event.key == pygame.K_s:
-                    screen_name = "settings"
+    def start_game():
+        nonlocal game, state, saved_result, saved_message, menu_notice
+        clean_name = username.strip()
+        if not clean_name:
+            menu_notice = "Please enter a username before playing."
+            return
+        best = database.personal_best(clean_name)
+        game = SnakeGame(clean_name, settings, best)
+        saved_result = False
+        saved_message = ""
+        menu_notice = ""
+        state = "game"
 
-        elif screen_name == "settings":
-            if event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_ESCAPE:
-                    save_settings(settings)
-                    screen_name = "menu"
-                elif event.key == pygame.K_1:
-                    settings["snake_color"] = COLOR_PRESETS["Green"]
-                    color_name = "Green"
-                elif event.key == pygame.K_2:
-                    settings["snake_color"] = COLOR_PRESETS["Blue"]
-                    color_name = "Blue"
-                elif event.key == pygame.K_3:
-                    settings["snake_color"] = COLOR_PRESETS["Purple"]
-                    color_name = "Purple"
-                elif event.key == pygame.K_4:
-                    settings["snake_color"] = COLOR_PRESETS["Orange"]
-                    color_name = "Orange"
-                elif event.key == pygame.K_g:
-                    settings["grid_overlay"] = not settings["grid_overlay"]
-                elif event.key == pygame.K_s:
-                    settings["sound"] = not settings["sound"]
+    while running:
+        clock.tick(60)
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+                continue
 
-        elif screen_name == "leaderboard":
-            if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
-                screen_name = "menu"
-
-        elif screen_name == "game":
-            if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
-                screen_name = "menu"
-            else:
-                game.handle_event(event)
-
-        elif screen_name == "game_over":
-            if event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_RETURN:
-                    screen_name = "menu"
-                elif event.key == pygame.K_r:
-                    game = SnakeGame(settings)
-                    screen_name = "game"
-                elif event.key == pygame.K_ESCAPE:
+            if state == "menu":
+                action = ui.menu_event(event)
+                if action == "play":
+                    start_game()
+                elif action == "leaderboard":
+                    leaderboard_rows = database.top_scores()
+                    leaderboard_error = database.last_error if leaderboard_rows is None else ""
+                    state = "leaderboard"
+                elif action == "settings":
+                    settings_draft = {
+                        **settings,
+                        "snake_color": settings["snake_color"][:],
+                    }
+                    state = "settings"
+                elif action == "quit":
                     running = False
 
-    if screen_name == "menu":
-        ui.draw_menu(username, database_status)
-    elif screen_name == "settings":
-        ui.draw_settings(settings, color_name)
-    elif screen_name == "leaderboard":
-        ui.draw_leaderboard(leaderboard_rows, leaderboard_error)
-    elif screen_name == "game":
-        game.update()
-        game.draw(screen, font, personal_best)
-        if game.game_over:
-            try:
-                db.save_session(player_id, game.score, game.level)
-                personal_best = db.get_personal_best(player_id)
-                saved_message = "Score saved to database"
-            except Exception as error:
-                saved_message = "Could not save score - check database"
-                print("Save error:", error)
-            screen_name = "game_over"
-    elif screen_name == "game_over":
-        ui.draw_game_over(username, game.score, game.level,
-                          personal_best, saved_message)
+                if state == "menu" and ui.name_focus and event.type == pygame.KEYDOWN and action is None:
+                    if event.key == pygame.K_BACKSPACE:
+                        username = username[:-1]
+                    elif event.unicode.isprintable() and event.unicode not in "\r\n":
+                        if len(username) < 50:
+                            username += event.unicode
+                        menu_notice = ""
 
-    pygame.display.flip()
-    clock.tick(game.speed if screen_name == "game" and game else 30)
+            elif state == "game":
+                if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+                    state = "menu"
+                elif game:
+                    game.handle_event(event)
 
-pygame.quit()
-sys.exit()
+            elif state == "game_over":
+                action = ui.game_over_event(event)
+                if action == "retry":
+                    start_game()
+                elif action == "menu":
+                    state = "menu"
+
+            elif state == "leaderboard":
+                if ui.back_button.collidepoint(getattr(event, "pos", (-1, -1))) and event.type == pygame.MOUSEBUTTONDOWN:
+                    state = "menu"
+                elif event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+                    state = "menu"
+
+            elif state == "settings":
+                action = ui.settings_event(event, settings_draft)
+                if action == "save":
+                    save_settings(settings_draft)
+                    settings = settings_draft
+                    settings_draft = None
+                    state = "menu"
+                elif action == "cancel":
+                    settings_draft = None
+                    state = "menu"
+
+        if state == "game" and game:
+            game.update()
+            if not game.alive:
+                if not saved_result:
+                    best = database.save_result(game.username, game.score, game.level_reached)
+                    if best is None:
+                        saved_message = "Could not save to PostgreSQL: " + database.last_error[:75]
+                    else:
+                        game.personal_best = best
+                        saved_message = "Result saved to PostgreSQL"
+                    saved_result = True
+                state = "game_over"
+
+        if state == "menu":
+            status = ("PostgreSQL connected" if not database.last_error
+                      else "PostgreSQL unavailable — check database_config.py")
+            if menu_notice:
+                status = menu_notice
+            ui.draw_menu(username, status)
+        elif state == "game" and game:
+            game.draw(screen)
+        elif state == "game_over" and game:
+            ui.draw_game_over(game.username, game.score, game.level_reached,
+                              game.personal_best, saved_message)
+        elif state == "leaderboard":
+            ui.draw_leaderboard(leaderboard_rows or [], leaderboard_error)
+        elif state == "settings":
+            ui.draw_settings(settings_draft)
+
+        pygame.display.flip()
+
+    pygame.quit()
+
+
+if __name__ == "__main__":
+    main()

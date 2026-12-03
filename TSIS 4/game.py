@@ -1,193 +1,398 @@
+"""Snake mechanics extended from the supplied Practice 10–11 source."""
+import math
 import random
-import pygame
-from config import *
+from array import array
 
-DIRECTIONS = {
-    pygame.K_UP: (0, -CELL_SIZE),
-    pygame.K_DOWN: (0, CELL_SIZE),
-    pygame.K_LEFT: (-CELL_SIZE, 0),
-    pygame.K_RIGHT: (CELL_SIZE, 0)
+import pygame
+
+from config import (
+    ARENA_HEIGHT, ARENA_WIDTH, ARENA_X, ARENA_Y, BASE_FPS, CELL_SIZE,
+    FPS_STEP, FOOD_TYPES, GRID_COLUMNS, GRID_ROWS, ITEM_LIFETIME_MS,
+    POINTS_PER_LEVEL, POWER_DURATION_MS, WINDOW_HEIGHT, WINDOW_WIDTH,
+)
+
+BLACK = (8, 12, 18)
+WHITE = (245, 246, 240)
+WALL_COLOR = (105, 115, 126)
+ARENA_COLOR = (19, 28, 36)
+DARK_RED = (115, 20, 34)
+POWER_COLORS = {"Speed boost": (70, 190, 245), "Slow motion": (185, 115, 240), "Shield": (255, 210, 70)}
+POWER_LABELS = {"Speed boost": "S", "Slow motion": "L", "Shield": "H"}
+DIR_KEYS = {
+    pygame.K_UP: (0, -1), pygame.K_w: (0, -1),
+    pygame.K_DOWN: (0, 1), pygame.K_s: (0, 1),
+    pygame.K_LEFT: (-1, 0), pygame.K_a: (-1, 0),
+    pygame.K_RIGHT: (1, 0), pygame.K_d: (1, 0),
 }
 
 
 class SnakeGame:
-    def __init__(self, settings):
+    def __init__(self, username, settings, personal_best=None):
+        self.username = username
         self.settings = settings
+        self.personal_best = personal_best
         self.reset()
+        self.sounds = self._make_sounds()
 
     def reset(self):
-        self.snake = [(300, 300), (280, 300), (260, 300)]
-        self.direction = (CELL_SIZE, 0)
+        self.snake = [(GRID_COLUMNS // 2, GRID_ROWS // 2)]
+        self.direction = (1, 0)
+        self.pending_direction = self.direction
         self.score = 0
         self.level = 1
-        self.food_eaten = 0
-        self.speed = FPS
-        self.game_over = False
+        self.level_reached = 1
+        self.fps = BASE_FPS
+        self.grow = 0
+        self.alive = True
+        self.blocked_by_shield = False
         self.message = ""
-        self.obstacles = []
-        self.food = None
-        self.food_weight = 1
-        self.food_color = RED
-        self.food_start = pygame.time.get_ticks()
-        self.powerup = None
-        self.powerup_start = 0
-        self.powerup_type = None
-        self.powerup_active_until = 0
-        self.shield = False
-        self.effect = ""
-        self.create_food()
+        self.message_until = 0
+        self.obstacles = set()
+        self.power_food = None
+        self.poison = None
+        self.active_power = None
+        self.power_until = 0
+        now = pygame.time.get_ticks()
+        self.last_move = now
+        self.food = self._spawn_food(now)
+        self.next_poison_at = now + random.randint(7000, 13000)
+        self.next_power_at = now + random.randint(8000, 14000)
 
-    def random_cell(self):
-        return (random.randrange(0, WIDTH, CELL_SIZE),
-                random.randrange(0, HEIGHT, CELL_SIZE))
+    def _make_sounds(self):
+        if not self.settings.get("sound", True) or not pygame.mixer.get_init():
+            return {}
+        rate = 22050
+        result = {}
+        for name, frequency in (("eat", 660), ("power", 880), ("crash", 170)):
+            samples = array("h", (int(4500 * math.sin(2 * math.pi * frequency * i / rate))
+                                   for i in range(rate // 12)))
+            try:
+                result[name] = pygame.mixer.Sound(buffer=samples.tobytes())
+            except pygame.error:
+                return {}
+        return result
 
-    def free_cell(self):
-        while True:
-            cell = self.random_cell()
-            if cell not in self.snake and cell not in self.obstacles:
-                return cell
+    def _play(self, name):
+        if self.settings.get("sound", True) and name in self.sounds:
+            self.sounds[name].play()
 
-    def create_food(self):
-        self.food = self.free_cell()
-        self.food_start = pygame.time.get_ticks()
-        if random.random() < 0.15:
-            self.food_weight = -2
-            self.food_color = PURPLE
-        else:
-            self.food_weight = random.randint(1, 3)
-            self.food_color = RED if self.food_weight == 1 else ORANGE if self.food_weight == 2 else YELLOW
+    @staticmethod
+    def _inside(pos):
+        x, y = pos
+        return 0 < x < GRID_COLUMNS - 1 and 0 < y < GRID_ROWS - 1
 
-    def add_obstacles(self):
-        count = min(5 + self.level, 18)
-        safe_area = [(x, y) for x in range(240, 361, CELL_SIZE)
-                     for y in range(240, 361, CELL_SIZE)]
-        attempts = 0
-        while len(self.obstacles) < count and attempts < 500:
-            cell = self.random_cell()
-            attempts += 1
-            if (cell not in self.snake and cell not in safe_area
-                    and cell != self.food and cell not in self.obstacles):
-                self.obstacles.append(cell)
+    def _occupied(self):
+        occupied = set(self.snake) | self.obstacles
+        if self.food:
+            occupied.add(self.food["pos"])
+        if self.poison:
+            occupied.add(self.poison["pos"])
+        if self.power_food:
+            occupied.add(self.power_food["pos"])
+        return occupied
 
-    def create_powerup(self):
-        if self.powerup is None and random.random() < 0.025:
-            self.powerup = self.free_cell()
-            self.powerup_type = random.choice(["speed", "slow", "shield"])
-            self.powerup_start = pygame.time.get_ticks()
+    def _spawn_food(self, now):
+        occupied = set(self.snake) | self.obstacles
+        if self.poison:
+            occupied.add(self.poison["pos"])
+        if self.power_food:
+            occupied.add(self.power_food["pos"])
+        available = [(x, y) for x in range(1, GRID_COLUMNS - 1)
+                     for y in range(1, GRID_ROWS - 1) if (x, y) not in occupied]
+        if not available:
+            return None
+        kind = random.choices(FOOD_TYPES, weights=[food["chance"] for food in FOOD_TYPES])[0]
+        return {"pos": random.choice(available), "weight": kind["weight"],
+                "color": kind["color"], "life": kind["life"], "born": now}
 
-    def activate_powerup(self):
-        self.effect = self.powerup_type
-        self.powerup_active_until = pygame.time.get_ticks() + 5000
-        if self.effect == "shield":
-            self.shield = True
-        elif self.effect == "speed":
-            self.speed = min(25, self.speed + 5)
-        elif self.effect == "slow":
-            self.speed = max(5, self.speed - 4)
+    def _spawn_poison(self, now):
+        occupied = self._occupied()
+        available = [(x, y) for x in range(1, GRID_COLUMNS - 1)
+                     for y in range(1, GRID_ROWS - 1) if (x, y) not in occupied]
+        if available:
+            self.poison = {"pos": random.choice(available), "born": now,
+                           "life": ITEM_LIFETIME_MS}
+
+    def _spawn_power(self, now):
+        occupied = self._occupied()
+        available = [(x, y) for x in range(1, GRID_COLUMNS - 1)
+                     for y in range(1, GRID_ROWS - 1) if (x, y) not in occupied]
+        if available:
+            self.power_food = {"pos": random.choice(available),
+                               "kind": random.choice(tuple(POWER_COLORS)),
+                               "born": now}
+
+    def _generate_obstacles(self):
+        head = self.snake[0]
+        forbidden = set(self.snake)
+        if self.food:
+            forbidden.add(self.food["pos"])
+        if self.poison:
+            forbidden.add(self.poison["pos"])
+        if self.power_food:
+            forbidden.add(self.power_food["pos"])
+        # Keep a clear radius around the snake so newly placed blocks cannot box it in.
+        candidates = [(x, y) for x in range(2, GRID_COLUMNS - 2)
+                      for y in range(2, GRID_ROWS - 2)
+                      if (x, y) not in forbidden and
+                      abs(x - head[0]) + abs(y - head[1]) > 4]
+        target_count = min(4 + (self.level - 3) * 2, 22)
+        for _ in range(100):
+            proposed = set(random.sample(candidates, min(target_count, len(candidates))))
+            free_neighbors = sum((head[0] + dx, head[1] + dy) not in proposed and
+                                 self._inside((head[0] + dx, head[1] + dy))
+                                 for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)))
+            if free_neighbors < 2:
+                continue
+            if self._reachable_count(head, proposed) >= 100:
+                self.obstacles = proposed
+                return
+        # Sparse fallback preserves open space even if randomized layouts were rejected.
+        self.obstacles = set()
+
+    def _reachable_count(self, start, blocks):
+        seen = {start}
+        stack = [start]
+        while stack:
+            x, y = stack.pop()
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nxt = (x + dx, y + dy)
+                if self._inside(nxt) and nxt not in blocks and nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        return len(seen)
 
     def handle_event(self, event):
         if event.type == pygame.KEYDOWN:
-            if event.key in DIRECTIONS:
-                new_direction = DIRECTIONS[event.key]
-                if (new_direction[0] != -self.direction[0]
-                        or new_direction[1] != -self.direction[1]):
-                    self.direction = new_direction
+            if event.key == pygame.K_ESCAPE:
+                return "menu"
+            if event.key in DIR_KEYS:
+                self._request_direction(DIR_KEYS[event.key])
+        return None
+
+    def _request_direction(self, direction):
+        if self.blocked_by_shield:
+            head = self.snake[0]
+            target = (head[0] + direction[0], head[1] + direction[1])
+            body = set(self.snake[:-1])
+            if (self._inside(target) and target not in self.obstacles and target not in body):
+                self.pending_direction = direction
+                self.direction = direction
+                self.blocked_by_shield = False
+                self.message = "SHIELD USED — SAFE TURN"
+            return
+        if direction != (-self.direction[0], -self.direction[1]):
+            self.pending_direction = direction
+
+    def _collision(self, target, growing):
+        x, y = target
+        hit_border = x <= 0 or x >= GRID_COLUMNS - 1 or y <= 0 or y >= GRID_ROWS - 1
+        body = self.snake if growing else self.snake[:-1]
+        return hit_border or target in body
+
+    def _hit(self):
+        if self.active_power == "Shield":
+            self.active_power = None
+            self.power_until = 0
+            self.blocked_by_shield = True
+            self.message = "SHIELD BLOCKED COLLISION — TURN!"
+            self.message_until = pygame.time.get_ticks() + 2500
+            self._play("power")
+            return
+        self.alive = False
+        self.message = "GAME OVER"
+        self._play("crash")
+
+    def _collect_power(self, item, now):
+        self.active_power = item["kind"]
+        self.power_until = (now + POWER_DURATION_MS
+                            if item["kind"] != "Shield" else 0)
+        self.message = item["kind"].upper() + " ACTIVATED"
+        self.message_until = now + 2000
+        self._play("power")
+
+    def _current_interval(self, now):
+        interval = max(75, int(1000 / self.fps))
+        if self.active_power == "Speed boost" and now < self.power_until:
+            interval = max(45, int(interval * 0.62))
+        elif self.active_power == "Slow motion" and now < self.power_until:
+            interval = int(interval * 1.55)
+        return interval
 
     def update(self):
-        if self.game_over:
+        now = pygame.time.get_ticks()
+        if not self.alive:
             return
 
-        now = pygame.time.get_ticks()
-        if self.powerup is not None and now - self.powerup_start > 8000:
-            self.powerup = None
-            self.powerup_type = None
+        if self.active_power in ("Speed boost", "Slow motion") and now >= self.power_until:
+            self.active_power = None
+            self.message = "POWER-UP ENDED"
+            self.message_until = now + 1300
+        if self.food and now - self.food["born"] >= self.food["life"]:
+            self.food = self._spawn_food(now)
+        if self.poison and now - self.poison["born"] >= self.poison["life"]:
+            self.poison = None
+        if self.power_food and now - self.power_food["born"] >= ITEM_LIFETIME_MS:
+            self.power_food = None
 
-        if self.effect and now > self.powerup_active_until:
-            if self.effect == "speed":
-                self.speed = max(FPS, self.speed - 5)
-            elif self.effect == "slow":
-                self.speed = min(25, self.speed + 4)
-            self.effect = ""
+        if self.poison is None and now >= self.next_poison_at:
+            if random.random() < 0.4:
+                self._spawn_poison(now)
+            self.next_poison_at = now + random.randint(8000, 15000)
+        if (self.power_food is None and self.active_power is None and
+                now >= self.next_power_at):
+            self._spawn_power(now)
+            self.next_power_at = now + random.randint(9000, 15000)
 
-        head = (self.snake[0][0] + self.direction[0],
-                self.snake[0][1] + self.direction[1])
-        eating = head == self.food
-        body = self.snake if eating else self.snake[:-1]
-
-        collision = (head[0] < 0 or head[0] >= WIDTH or
-                     head[1] < 0 or head[1] >= HEIGHT or
-                     head in body or head in self.obstacles)
-
-        if collision:
-            if self.shield:
-                self.shield = False
-                self.effect = ""
-                return
-            self.game_over = True
-            self.message = "Game over"
+        if self.food is None:
+            self.food = self._spawn_food(now)
+        if self.blocked_by_shield:
+            return
+        if now - self.last_move < self._current_interval(now):
+            return
+        self.last_move = now
+        self.direction = self.pending_direction
+        dx, dy = self.direction
+        hx, hy = self.snake[0]
+        head = (hx + dx, hy + dy)
+        eats_food = self.food is not None and head == self.food["pos"]
+        will_grow = self.grow > 0 or (eats_food and self.food["weight"] > 1)
+        if self._collision(head, will_grow):
+            self._hit()
+            return
+        if head in self.obstacles:
+            self.alive = False
+            self.message = "OBSTACLE HIT"
+            self._play("crash")
             return
 
         self.snake.insert(0, head)
-
-        if eating:
-            if self.food_weight == -2:
-                del self.snake[-2:]
-                self.score = max(0, self.score - 2)
-                if len(self.snake) <= 1:
-                    self.game_over = True
-                    return
-            else:
-                self.score += self.food_weight
-                self.food_eaten += 1
-                if self.food_eaten % 3 == 0:
-                    self.level += 1
-                    self.speed += 2
-                    if self.level == 3:
-                        self.add_obstacles()
-                    elif self.level > 3:
-                        self.add_obstacles()
-            self.create_food()
+        if eats_food:
+            kind = self.food
+            self.score += kind["weight"]
+            self.grow += kind["weight"] - 1
+            self.food = self._spawn_food(now)
+            new_level = 1 + self.score // POINTS_PER_LEVEL
+            if new_level != self.level:
+                self.level = new_level
+                self.level_reached = new_level
+                self.fps = BASE_FPS + (self.level - 1) * FPS_STEP
+                if self.level >= 3:
+                    self._generate_obstacles()
+                self.message = f"LEVEL {self.level}!"
+                self.message_until = now + 1800
+            self._play("eat")
+        elif self.grow > 0:
+            self.grow -= 1
         else:
             self.snake.pop()
 
-        self.create_powerup()
-        if self.powerup and head == self.powerup:
-            self.activate_powerup()
-            self.powerup = None
-            self.powerup_type = None
+        if self.poison and head == self.poison["pos"]:
+            self.poison = None
+            self.grow = 0
+            if len(self.snake) - 2 <= 1:
+                self.alive = False
+                self.message = "POISON — SNAKE TOO SHORT!"
+                self._play("crash")
+                return
+            self.snake = self.snake[:-2]
+            self.message = "POISON! -2 SEGMENTS"
+            self.message_until = now + 1800
 
-        if now - self.food_start > 5000:
-            self.create_food()
+        if self.power_food and head == self.power_food["pos"]:
+            item = self.power_food
+            self.power_food = None
+            self._collect_power(item, now)
 
-    def draw(self, screen, font, personal_best):
+    def draw(self, screen):
         screen.fill(BLACK)
-        if self.settings["grid_overlay"]:
-            for x in range(0, WIDTH, CELL_SIZE):
-                pygame.draw.line(screen, (35, 35, 35), (x, 0), (x, HEIGHT))
-            for y in range(0, HEIGHT, CELL_SIZE):
-                pygame.draw.line(screen, (35, 35, 35), (0, y), (WIDTH, y))
+        arena = pygame.Rect(ARENA_X, ARENA_Y, ARENA_WIDTH, ARENA_HEIGHT)
+        pygame.draw.rect(screen, ARENA_COLOR, arena)
 
-        for block in self.obstacles:
-            pygame.draw.rect(screen, (120, 120, 120),
-                             (block[0], block[1], CELL_SIZE, CELL_SIZE))
-        snake_color = tuple(self.settings["snake_color"])
-        for part in self.snake:
-            pygame.draw.rect(screen, snake_color,
-                             (part[0], part[1], CELL_SIZE, CELL_SIZE))
-        pygame.draw.rect(screen, self.food_color,
-                         (self.food[0], self.food[1], CELL_SIZE, CELL_SIZE))
+        for x in range(GRID_COLUMNS):
+            for y in range(GRID_ROWS):
+                if x in (0, GRID_COLUMNS - 1) or y in (0, GRID_ROWS - 1):
+                    pygame.draw.rect(screen, WALL_COLOR,
+                                     (ARENA_X + x * CELL_SIZE, ARENA_Y + y * CELL_SIZE,
+                                      CELL_SIZE, CELL_SIZE))
+        if self.settings.get("grid_overlay", True):
+            grid_color = (31, 43, 52)
+            for x in range(GRID_COLUMNS + 1):
+                px = ARENA_X + x * CELL_SIZE
+                pygame.draw.line(screen, grid_color, (px, ARENA_Y), (px, ARENA_Y + ARENA_HEIGHT))
+            for y in range(GRID_ROWS + 1):
+                py = ARENA_Y + y * CELL_SIZE
+                pygame.draw.line(screen, grid_color, (ARENA_X, py), (ARENA_X + ARENA_WIDTH, py))
 
-        if self.powerup:
-            colors = {"speed": RED, "slow": BLUE, "shield": YELLOW}
-            pygame.draw.rect(screen, colors[self.powerup_type],
-                             (self.powerup[0], self.powerup[1], CELL_SIZE, CELL_SIZE))
+        for x, y in self.obstacles:
+            rect = self._cell_rect((x, y))
+            pygame.draw.rect(screen, (125, 93, 67), rect, border_radius=3)
+            pygame.draw.rect(screen, (194, 151, 103), rect, 2, border_radius=3)
 
-        screen.blit(font.render("Score: " + str(self.score), True, WHITE), (10, 8))
-        screen.blit(font.render("Level: " + str(self.level), True, WHITE), (230, 8))
-        screen.blit(font.render("Best: " + str(personal_best), True, WHITE), (430, 8))
-        remaining = max(0, 5 - (pygame.time.get_ticks() - self.food_start) // 1000)
-        screen.blit(font.render("Food: " + str(self.food_weight) + "  Time: " + str(remaining),
-                                True, WHITE), (10, 35))
-        status = "Shield" if self.shield else self.effect.title() if self.effect else ""
-        if status:
-            screen.blit(font.render(status, True, YELLOW), (430, 35))
+        if self.food:
+            x, y = self.food["pos"]
+            rect = self._cell_rect((x, y))
+            pygame.draw.rect(screen, self.food["color"], rect.inflate(-3, -3), border_radius=5)
+            label = pygame.font.SysFont("Verdana", 11, bold=True).render(
+                str(self.food["weight"]), True, WHITE)
+            screen.blit(label, label.get_rect(center=rect.center))
+            remaining = max(0, 1 - (pygame.time.get_ticks() - self.food["born"]) / self.food["life"])
+            pygame.draw.rect(screen, WHITE, (rect.x, rect.y - 4, int(CELL_SIZE * remaining), 3))
+
+        if self.poison:
+            rect = self._cell_rect(self.poison["pos"])
+            pygame.draw.circle(screen, DARK_RED, rect.center, CELL_SIZE // 2 - 2)
+            pygame.draw.circle(screen, (230, 70, 74), rect.center, CELL_SIZE // 2 - 2, 2)
+            label = pygame.font.SysFont("Verdana", 10, bold=True).render("P", True, WHITE)
+            screen.blit(label, label.get_rect(center=rect.center))
+
+        if self.power_food:
+            rect = self._cell_rect(self.power_food["pos"])
+            color = POWER_COLORS[self.power_food["kind"]]
+            pygame.draw.circle(screen, color, rect.center, CELL_SIZE // 2 - 2)
+            label = pygame.font.SysFont("Verdana", 10, bold=True).render(
+                POWER_LABELS[self.power_food["kind"]], True, BLACK)
+            screen.blit(label, label.get_rect(center=rect.center))
+
+        color = tuple(self.settings.get("snake_color", [70, 210, 130]))
+        for index, cell in enumerate(self.snake):
+            rect = self._cell_rect(cell).inflate(-2, -2)
+            segment_color = tuple(min(255, channel + 28) for channel in color) if index == 0 else color
+            pygame.draw.rect(screen, segment_color, rect, border_radius=4)
+            pygame.draw.rect(screen, BLACK, rect, 1, border_radius=4)
+
+        font = pygame.font.SysFont("Verdana", 18)
+        small = pygame.font.SysFont("Verdana", 13)
+        screen.blit(font.render(f"{self.username}   Score: {self.score}   Level: {self.level}",
+                                True, WHITE), (ARENA_X, 17))
+        best_text = "—" if self.personal_best is None else str(self.personal_best)
+        screen.blit(small.render(f"Personal best: {best_text}", True, (255, 218, 105)),
+                    (ARENA_X, 47))
+
+        power_text = "Power-up: none"
+        if self.active_power:
+            if self.active_power == "Shield":
+                power_text = "Power-up: Shield (until used)"
+            else:
+                seconds = max(0, self.power_until - pygame.time.get_ticks()) / 1000
+                power_text = f"Power-up: {self.active_power} {seconds:.1f}s"
+        screen.blit(small.render(power_text, True, (120, 210, 245)), (ARENA_X + 360, 47))
+        help_line = "Arrows / WASD: move    ESC: menu"
+        screen.blit(small.render(help_line, True, (170, 180, 190)), (ARENA_X, ARENA_Y + ARENA_HEIGHT + 12))
+
+        now = pygame.time.get_ticks()
+        if self.message and (self.message_until == 0 or now < self.message_until):
+            banner = pygame.font.SysFont("Verdana", 17, bold=True).render(self.message, True, (255, 226, 120))
+            screen.blit(banner, banner.get_rect(center=(WINDOW_WIDTH // 2, ARENA_Y - 13)))
+        if not self.alive:
+            overlay = pygame.Surface((WINDOW_WIDTH, WINDOW_HEIGHT), pygame.SRCALPHA)
+            overlay.fill((0, 0, 0, 150))
+            screen.blit(overlay, (0, 0))
+            title = pygame.font.SysFont("Verdana", 40, bold=True).render("GAME OVER", True, (255, 95, 95))
+            screen.blit(title, title.get_rect(center=(WINDOW_WIDTH // 2, WINDOW_HEIGHT // 2)))
+
+    @staticmethod
+    def _cell_rect(pos):
+        x, y = pos
+        return pygame.Rect(ARENA_X + x * CELL_SIZE, ARENA_Y + y * CELL_SIZE,
+                           CELL_SIZE, CELL_SIZE)
